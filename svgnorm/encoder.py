@@ -14,6 +14,7 @@ from ._utils import (
     clamp_flat_path,
     simplify_flat_path,
     parse_style_attr,
+    normalize_color,
     blend_with_white,
     coords_to_tokens,
     colors_to_tokens,
@@ -74,10 +75,13 @@ class SVGEncoder:
             M_norm = self._compute_norm_matrix(root, ts)
 
             # Pre-processing
-            self._inline_styles(root)
+            self._parse_style_block(root)   # <style> CSS → inline attrs
+            self._inline_styles(root)       # style="" → individual attrs
             defs_map = self._collect_defs(root)
             self._expand_use(root, defs_map)
             self._push_group_styles(root, {})
+            self._normalize_elem_colors(root)  # all colors → #rrggbb
+            self._filter_classes(root)      # keep only curve/latex classes
             self._remove_defs(root)
 
             # Build cumulative SVG-transform map AFTER <use> expansion
@@ -158,6 +162,11 @@ class SVGEncoder:
                         elem.attrib['stroke-width'] = str(round(sw_num * sw_scale, 4))
                     except Exception:
                         pass
+
+            # Post-main-loop: structural / attribute cleanup
+            self._apply_dasharray(root)   # stroke-dasharray → stroke-dash token
+            self._apply_whitelist(root)   # strip non-whitelisted attributes
+            self._reassign_ids(root)      # clean sequential ids
 
             # Apply subpath splits
             for parent, elem, subpaths in pending_splits:
@@ -375,3 +384,134 @@ class SVGEncoder:
             elem.attrib['fill'] = blend_with_white(elem.attrib['fill'], eff_fill)
         if eff_stroke < 1.0 and 'stroke' in elem.attrib:
             elem.attrib['stroke'] = blend_with_white(elem.attrib['stroke'], eff_stroke)
+
+    # ------------------------------------------------------------------
+    # New pre-processing helpers
+    # ------------------------------------------------------------------
+
+    def _parse_style_block(self, root: ET.Element) -> None:
+        """Parse <style> CSS rules and apply them as inline presentation attrs.
+
+        Handles element, .class, and #id selectors (no complex combinators).
+        Lower specificity than inline attributes — never overwrites existing attrs.
+        Removes <style> elements afterwards.
+        """
+        rules: list[tuple[str, dict[str, str]]] = []
+        for elem in root.iter():
+            tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
+            if tag == 'style' and elem.text:
+                for m in re.finditer(r'([^{]+)\{([^}]+)\}', elem.text):
+                    props = parse_style_attr(m.group(2))
+                    for sel in m.group(1).split(','):
+                        rules.append((sel.strip(), props))
+
+        if not rules:
+            return
+
+        for elem in root.iter():
+            tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
+            if tag == 'style':
+                continue
+            elem_id      = elem.attrib.get('id', '')
+            elem_classes = set(elem.attrib.get('class', '').split())
+            for selector, props in rules:
+                if selector.startswith('.'):
+                    match = selector[1:] in elem_classes
+                elif selector.startswith('#'):
+                    match = selector[1:] == elem_id
+                else:
+                    match = selector == tag
+                if match:
+                    for prop, val in props.items():
+                        if prop not in elem.attrib:
+                            elem.attrib[prop] = val
+
+        # Remove <style> elements
+        for parent in list(root.iter()):
+            for child in list(parent):
+                ctag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+                if ctag == 'style':
+                    parent.remove(child)
+
+    def _normalize_elem_colors(self, root: ET.Element) -> None:
+        """Convert all fill/stroke values to lowercase #rrggbb hex in-place."""
+        for elem in root.iter():
+            for attr in ('fill', 'stroke'):
+                if attr in elem.attrib:
+                    elem.attrib[attr] = normalize_color(elem.attrib[attr])
+
+    def _filter_classes(self, root: ET.Element) -> None:
+        """Keep only semantic class tokens (curve, latex); strip all others."""
+        _KEEP = {'curve', 'latex'}
+        for elem in root.iter():
+            if 'class' not in elem.attrib:
+                continue
+            kept = {c for c in elem.attrib['class'].split() if c in _KEEP}
+            if kept:
+                elem.attrib['class'] = ' '.join(sorted(kept))
+            else:
+                del elem.attrib['class']
+
+    # ------------------------------------------------------------------
+    # New post-main-loop helpers
+    # ------------------------------------------------------------------
+
+    def _apply_dasharray(self, root: ET.Element) -> None:
+        """Convert stroke-dasharray to a semantic stroke-dash token.
+
+        Heuristic: if the first dash segment ≤ 2px it is 'dotted', else 'dashed'.
+        'none' dasharray is removed without adding stroke-dash.
+        """
+        for elem in root.iter():
+            if 'stroke-dasharray' not in elem.attrib:
+                continue
+            raw = elem.attrib.pop('stroke-dasharray').strip()
+            if not raw or raw == 'none':
+                continue
+            nums = re.findall(r'[\d.]+', raw)
+            if not nums:
+                continue
+            first = float(nums[0])
+            elem.attrib['stroke-dash'] = 'dotted' if first <= 2 else 'dashed'
+
+    # Attribute whitelists per element type
+    _WL_SVG    = {'viewBox', 'width', 'height',
+                  '{http://www.w3.org/2000/svg}'}   # sentinel, handled below
+    _WL_PATH   = {'id', 'class', 'fill', 'stroke', 'stroke-width', 'stroke-dash', 'd'}
+    _WL_TEXT   = {'id', 'class', 'fill', 'stroke', 'stroke-width', 'font-size', 'x', 'y'}
+    _WL_G      = {'id'}
+
+    def _apply_whitelist(self, root: ET.Element) -> None:
+        """Strip attributes that are not on the per-element whitelist."""
+        for elem in root.iter():
+            tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
+            if tag == 'svg':
+                keep = {'viewBox', 'width', 'height'}
+                # preserve xmlns namespace declarations (have no local name)
+                for attr in list(elem.attrib):
+                    if attr not in keep and not attr.startswith('{'):
+                        del elem.attrib[attr]
+            elif tag == 'path':
+                for attr in list(elem.attrib):
+                    if attr not in self._WL_PATH:
+                        del elem.attrib[attr]
+            elif tag == 'text':
+                for attr in list(elem.attrib):
+                    if attr not in self._WL_TEXT:
+                        del elem.attrib[attr]
+            elif tag == 'g':
+                for attr in list(elem.attrib):
+                    if attr not in self._WL_G:
+                        del elem.attrib[attr]
+            # marker / other structural elements: leave untouched
+
+    def _reassign_ids(self, root: ET.Element) -> None:
+        """Replace verbose original IDs with clean sequential ones (p_1, t_1, …)."""
+        counters: dict[str, int] = {}
+        for elem in root.iter():
+            if 'id' not in elem.attrib:
+                continue
+            tag = elem.tag.split('}')[-1] if '}' in elem.tag else elem.tag
+            prefix = tag[0]   # 'p' for path, 't' for text, 'g' for g, …
+            counters[prefix] = counters.get(prefix, 0) + 1
+            elem.attrib['id'] = f"{prefix}_{counters[prefix]}"

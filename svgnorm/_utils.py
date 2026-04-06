@@ -6,6 +6,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import numpy as np
 from pathlib import Path
+from PIL import ImageColor
 from svgpathtools import parse_path, Line
 
 
@@ -277,13 +278,32 @@ def parse_style_attr(style_str: str) -> dict[str, str]:
     return result
 
 
+def normalize_color(color_str: str) -> str:
+    """Convert any CSS color value to lowercase #rrggbb hex.
+
+    Handles: named colors (red), rgb(...), hsl(...), #RGB, #RRGGBB.
+    Returns the original string unchanged if conversion fails or if the
+    value is 'none' / 'currentColor' / a token.
+    """
+    if not color_str:
+        return color_str
+    cs = color_str.strip().lower()
+    if cs in ('none', 'currentcolor', 'inherit', 'transparent'):
+        return cs
+    if cs.startswith('<'):          # already a token, leave it
+        return color_str
+    try:
+        rgb = ImageColor.getrgb(color_str)
+        r, g, b = rgb[0], rgb[1], rgb[2]
+        return f"#{r:02x}{g:02x}{b:02x}"
+    except (ValueError, TypeError, AttributeError):
+        return color_str
+
+
 def blend_with_white(color: str, opacity: float) -> str:
-    """Blend a hex color with a white background at the given opacity [0,1]."""
-    if not color or not color.startswith('#'):
-        return color
-    if len(color) == 4:
-        color = '#' + ''.join(c * 2 for c in color[1:])
-    if len(color) != 7:
+    """Blend a CSS color with a white background at the given opacity [0,1]."""
+    color = normalize_color(color)
+    if not color or not color.startswith('#') or len(color) != 7:
         return color
     try:
         r = int(color[1:3], 16)
@@ -337,20 +357,22 @@ def tokens_to_sw(svg_str: str) -> str:
 # ===========================================================================
 
 def color_to_token(color_str: str) -> str:
-    """#RRGGBB  →  <col_N>  (256³ quantised to 16³, N in 0-4095)."""
-    if not color_str or not color_str.startswith('#'):
+    """Any CSS color → <col_N> (256³ quantised to 16³, N in 0-4095).
+
+    'none' / 'currentColor' etc. are returned unchanged.
+    """
+    if not color_str:
         return color_str
-    if len(color_str) == 4:
-        color_str = '#' + ''.join(c * 2 for c in color_str[1:])
-    if len(color_str) == 7:
-        try:
-            r = int(color_str[1:3], 16) // 16
-            g = int(color_str[3:5], 16) // 16
-            b = int(color_str[5:7], 16) // 16
-            return f"<col_{r * 256 + g * 16 + b}>"
-        except ValueError:
-            pass
-    return color_str
+    color_str = normalize_color(color_str)
+    if not color_str.startswith('#') or len(color_str) != 7:
+        return color_str
+    try:
+        r = int(color_str[1:3], 16) // 16
+        g = int(color_str[3:5], 16) // 16
+        b = int(color_str[5:7], 16) // 16
+        return f"<col_{r * 256 + g * 16 + b}>"
+    except ValueError:
+        return color_str
 
 
 def token_to_color(token_str: str) -> str:
@@ -417,10 +439,14 @@ def tokens_to_coords(svg_str: str) -> str:
 
 
 def colors_to_tokens(svg_str: str) -> str:
-    """Replace #RRGGBB / #RGB values in fill/stroke attributes with <col_N>."""
+    """Replace fill/stroke color values in SVG text with <col_N> tokens.
+
+    After _normalize_colors() all colors are already #rrggbb, so we only
+    need to match hex values here.  'none' is intentionally left as-is.
+    """
     for attr in ('fill', 'stroke'):
         svg_str = re.sub(
-            fr'{attr}="(#[0-9a-fA-F]{{3,6}})"',
+            fr'{attr}="(#[0-9a-fA-F]{{6}})"',
             lambda m, a=attr: f'{a}="{color_to_token(m.group(1))}"',
             svg_str,
         )
