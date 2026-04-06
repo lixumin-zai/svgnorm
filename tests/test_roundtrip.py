@@ -5,7 +5,8 @@ from pathlib import Path
 from svgnorm import SVGEncoder, SVGDecoder, SVGConfig
 
 DATA_DIR = Path(__file__).parent.parent / "data" / "test_data"
-TEST_FILES = list(DATA_DIR.glob("physics_0*.svg")) if DATA_DIR.exists() else []
+TEST_FILES = [p for p in DATA_DIR.glob("physics_0*.svg")
+              if DATA_DIR.exists() and '_normalized' not in p.name]
 
 
 def _load(path: Path) -> str:

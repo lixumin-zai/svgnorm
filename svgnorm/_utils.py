@@ -370,28 +370,44 @@ def token_to_color(token_str: str) -> str:
 # ===========================================================================
 
 def coords_to_tokens(svg_str: str, target_size: int = 511) -> str:
-    """Replace numeric values in path d and geometric attributes with <loc_N>.
+    """Replace coordinates with <loc_N> tokens.
 
+    Only two places are tokenised:
+    - numbers inside  path d="..."  attributes
+    - x/y attributes on <text ...> opening tags
+
+    All other numeric attributes (width, height, cx, cy, r, …) are left as-is.
     Coordinates are strictly clamped to [0, target_size].
     """
     def clamp_token(val_str: str) -> str:
         val = max(0, min(target_size, round(float(val_str))))
         return f"<loc_{val}>"
 
+    # 1. path d attribute
     def replace_d_attr(match: re.Match) -> str:
         new_d = re.sub(r'(-?\d+(?:\.\d+)?)', lambda m: clamp_token(m.group(1)),
                        match.group(1))
         return f'd="{new_d}"'
 
-    svg_str = re.sub(r'd="([^"]+)"', replace_d_attr, svg_str)
+    svg_str = re.sub(r'(?<!\w)d="([^"]+)"', replace_d_attr, svg_str)
 
-    for attr in ('x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry',
-                 'x1', 'y1', 'x2', 'y2'):
-        svg_str = re.sub(
-            fr'{attr}="(-?\d+(?:\.\d+)?)"',
-            lambda m, a=attr: f'{a}="<loc_{max(0, min(target_size, round(float(m.group(1)))))}>"',
-            svg_str,
+    # 2. x and y on <text ...> opening tags only
+    def replace_text_tag(match: re.Match) -> str:
+        tag = match.group(0)
+        tag = re.sub(
+            r'\bx="(-?\d+(?:\.\d+)?)"',
+            lambda m: f'x="{clamp_token(m.group(1))}"',
+            tag,
         )
+        tag = re.sub(
+            r'\by="(-?\d+(?:\.\d+)?)"',
+            lambda m: f'y="{clamp_token(m.group(1))}"',
+            tag,
+        )
+        return tag
+
+    svg_str = re.sub(r'<text\b[^>]*>', replace_text_tag, svg_str)
+
     return svg_str
 
 
